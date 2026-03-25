@@ -1,0 +1,735 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Play, Square, Download, Mic, Volume2, ShoppingBag, ShoppingCart, Settings, Check, Loader2, Wand2, Type, Sparkles, Layers, FileDown, Archive } from 'lucide-react';
+
+// --- UTILITIES ---
+
+// 1. PCM to WAV Converter
+const pcmToWav = (pcmData, sampleRate = 24000) => {
+  const buffer = new ArrayBuffer(44 + pcmData.byteLength);
+  const view = new DataView(buffer);
+
+  const writeString = (view, offset, string) => {
+    for (let i = 0; i < string.length; i++) {
+      view.setUint8(offset + i, string.charCodeAt(i));
+    }
+  };
+
+  writeString(view, 0, 'RIFF');
+  view.setUint32(4, 36 + pcmData.byteLength, true);
+  writeString(view, 8, 'WAVE');
+  writeString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(view, 36, 'data');
+  view.setUint32(40, pcmData.byteLength, true);
+
+  const pcmView = new Uint8Array(pcmData);
+  const wavView = new Uint8Array(buffer, 44);
+  wavView.set(pcmView);
+
+  return new Blob([buffer], { type: 'audio/wav' });
+};
+
+// 2. Helper untuk Download Single File
+const downloadBlob = (blob, filename) => {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+};
+
+// 3. Helper untuk Load JSZip secara dinamis
+const loadJSZip = () => {
+  return new Promise((resolve, reject) => {
+    if (window.JSZip) return resolve(window.JSZip);
+    const script = document.createElement('script');
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
+    script.onload = () => resolve(window.JSZip);
+    script.onerror = reject;
+    document.head.appendChild(script);
+  });
+};
+
+// 4. Helper untuk Fetch dengan Retry (Backoff Exponential)
+const fetchWithRetry = async (url, options, retries = 5) => {
+  let lastError;
+  for (let i = 0; i < retries; i++) {
+    try {
+      const response = await fetch(url, options);
+      
+      // Cek status HTTP terlebih dahulu
+      if (!response.ok) {
+        let errorMsg = `HTTP Error: ${response.status}`;
+        try {
+           const errorText = await response.text();
+           if (errorText) errorMsg += ` - ${errorText}`;
+        } catch (e) { /* ignore text parse error */ }
+        throw new Error(errorMsg);
+      }
+
+      // Coba parse JSON
+      const data = await response.json();
+      return data;
+    } catch (error) {
+      lastError = error;
+      // Jika ini bukan percobaan terakhir, tunggu sebentar sebelum retry
+      if (i < retries - 1) {
+        const delay = Math.pow(2, i) * 1000; // 1s, 2s, 4s, 8s, 16s
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
+  throw lastError;
+};
+
+// --- DATA: 10 VOICE OPTIONS ---
+const AI_VOICES = [
+  { id: 'Kore', name: 'Kore - Ceria (Cewek)', gender: 'female', style: 'Energik' },
+  { id: 'Fenrir', name: 'Fenrir - Tegas (Cowok)', gender: 'male', style: 'Berwibawa' },
+  { id: 'Puck', name: 'Puck - Santai (Cowok)', gender: 'male', style: 'Natural' },
+  { id: 'Aoede', name: 'Aoede - Elegan (Cewek)', gender: 'female', style: 'Mewah' },
+  { id: 'Charon', name: 'Charon - Deep (Cowok)', gender: 'male', style: 'Berat' },
+  { id: 'Zephyr', name: 'Zephyr - Soft (Cewek)', gender: 'female', style: 'Lembut' },
+  { id: 'Leda', name: 'Leda - Diplomatik (Cewek)', gender: 'female', style: 'Formal' },
+  { id: 'Orus', name: 'Orus - Hype (Cowok)', gender: 'male', style: 'Semangat' },
+  { id: 'Callirrhoe', name: 'Callirrhoe - Ramah (Cewek)', gender: 'female', style: 'Friendly' },
+  { id: 'Iapetus', name: 'Iapetus - Wibawa (Cowok)', gender: 'male', style: 'Senior' },
+];
+
+export default function VoiceOverAI() {
+  const apiKey = ""; // Environment variable automatically injected
+
+  // --- State ---
+  const [productName, setProductName] = useState('');
+  const [productDesc, setProductDesc] = useState('');
+  
+  const [ctaType, setCtaType] = useState('tiktok');
+  const [customCtaText, setCustomCtaText] = useState('');
+
+  const [selectedVoices, setSelectedVoices] = useState(['Kore']);
+  const [generateCount, setGenerateCount] = useState(3);
+  const [maxChars, setMaxChars] = useState(250);
+
+  const [scriptResults, setScriptResults] = useState([]);
+  const [isGeneratingScripts, setIsGeneratingScripts] = useState(false);
+  
+  const [audioCache, setAudioCache] = useState({}); // Map scriptId -> BlobURL
+  const [wavBlobs, setWavBlobs] = useState({}); // Map scriptId -> Blob Object (untuk download all)
+  const [loadingAudio, setLoadingAudio] = useState({}); // Map scriptId -> boolean
+  const [isZipping, setIsZipping] = useState(false);
+  const [playingId, setPlayingId] = useState(null);
+  
+  const audioRef = useRef(new Audio());
+
+  // Load JSZip on mount
+  useEffect(() => {
+    loadJSZip().catch(e => console.error("Gagal memuat JSZip", e));
+  }, []);
+
+  // --- LOGIC 1: Smart Script Generation (Gemini Text API) ---
+  const generateSmartScripts = async () => {
+    if (!productName || !productDesc) {
+      alert("Mohon isi data produk dulu ya.");
+      return;
+    }
+    if (selectedVoices.length === 0) {
+      alert("Pilih minimal satu narator.");
+      return;
+    }
+
+    setIsGeneratingScripts(true);
+    setScriptResults([]);
+    setAudioCache({});
+    setWavBlobs({});
+
+    try {
+      const ctaText = ctaType === 'tiktok' ? "Klik keranjang kuning" : 
+                      ctaType === 'shopee' ? "Cek keranjang oren" : 
+                      customCtaText || "Klik link di bio";
+
+      const prompt = `
+        Bertindaklah sebagai Copywriter Profesional khusus konten media sosial (TikTok/Reels).
+        Tugas: Buat ${generateCount} variasi naskah voice over pendek untuk produk berikut:
+        - Nama Produk: ${productName}
+        - Deskripsi: ${productDesc}
+        - Call to Action (CTA): ${ctaText}
+        
+        Ketentuan:
+        1. Gunakan Bahasa Indonesia yang natural, luwes, dan "gaul" (tidak kaku seperti robot).
+        2. Struktur setiap naskah harus: Hook (pembuka menarik) -> Isi (Benefit/Masalah) -> CTA.
+        3. Setiap variasi harus memiliki sudut pandang atau gaya bahasa yang sedikit berbeda (misal: satu antusias, satu storytelling, satu to-the-point).
+        4. PENTING: Target panjang naskah adalah SEKITAR ${maxChars} karakter. Usahakan isinya padat dan mendekati jumlah karakter ini (boleh sedikit kurang atau sedikit lebih), jangan terlalu pendek.
+        5. Output HARUS berupa JSON Array of Strings murni. Contoh format: ["Naskah 1...", "Naskah 2..."]. Jangan ada markdown atau teks lain.
+      `;
+
+      // Menggunakan fetchWithRetry agar lebih robust
+      const data = await fetchWithRetry(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }]
+          })
+        }
+      );
+
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (!rawText) throw new Error("Gagal mendapatkan respons AI (Format salah).");
+
+      // Bersihkan markdown block ```json ... ``` jika ada
+      const cleanedText = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
+      let scriptsArray = [];
+      
+      try {
+        scriptsArray = JSON.parse(cleanedText);
+      } catch (e) {
+        console.error("JSON Parse Error", e);
+        // Fallback jika AI gagal format JSON: Split by newlines
+        scriptsArray = cleanedText.split('\n').filter(line => line.length > 20);
+      }
+
+      // Map scripts ke object structure kita
+      const newScripts = scriptsArray.slice(0, generateCount).map((text, index) => {
+        const voicesPool = selectedVoices;
+        const voiceId = voicesPool[index % voicesPool.length];
+        const voiceInfo = AI_VOICES.find(v => v.id === voiceId);
+
+        return {
+          id: Date.now() + index,
+          voiceId: voiceId,
+          voiceName: voiceInfo.name,
+          text: text,
+        };
+      });
+
+      setScriptResults(newScripts);
+
+    } catch (error) {
+      console.error("Script Generation Error:", error);
+      alert("Gagal membuat naskah otomatis. Silakan coba lagi sebentar lagi.");
+    } finally {
+      setIsGeneratingScripts(false);
+    }
+  };
+
+  // --- LOGIC 2: Audio Generation (Gemini TTS API) ---
+  const fetchAudio = async (scriptItem) => {
+    // Return existing if cached
+    if (audioCache[scriptItem.id]) return audioCache[scriptItem.id];
+
+    setLoadingAudio(prev => ({ ...prev, [scriptItem.id]: true }));
+
+    try {
+      const payload = {
+        contents: [{ parts: [{ text: scriptItem.text }] }],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: scriptItem.voiceId
+              }
+            }
+          }
+        }
+      };
+
+      // Menggunakan fetchWithRetry
+      const data = await fetchWithRetry(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }
+      );
+      
+      if (!data.candidates?.[0]?.content?.parts?.[0]?.inlineData) {
+        throw new Error("Gagal generate audio (Data kosong).");
+      }
+
+      // Convert Base64 -> WAV
+      const base64Audio = data.candidates[0].content.parts[0].inlineData.data;
+      const binaryString = window.atob(base64Audio);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+
+      const wavBlob = pcmToWav(bytes.buffer, 24000); 
+      const audioUrl = URL.createObjectURL(wavBlob);
+
+      // Save to state
+      setWavBlobs(prev => ({ ...prev, [scriptItem.id]: wavBlob }));
+      setAudioCache(prev => ({ ...prev, [scriptItem.id]: audioUrl }));
+      setLoadingAudio(prev => ({ ...prev, [scriptItem.id]: false }));
+      
+      return audioUrl;
+
+    } catch (error) {
+      console.error("API Error:", error);
+      setLoadingAudio(prev => ({ ...prev, [scriptItem.id]: false }));
+      return null;
+    }
+  };
+
+  // --- LOGIC 3: Batch Operations ---
+  const generateAllAudios = async () => {
+    const itemsToProcess = scriptResults.filter(item => !audioCache[item.id]);
+    
+    if (itemsToProcess.length === 0) {
+      alert("Semua audio sudah digenerate!");
+      return;
+    }
+    
+    // Proses satu per satu untuk menghindari overload browser/network
+    // Promise.all bisa digunakan, tapi sequential lebih aman untuk kestabilan UI
+    for (const item of itemsToProcess) {
+       await fetchAudio(item);
+       // Sedikit delay agar UI sempat update
+       await new Promise(r => setTimeout(r, 100)); 
+    }
+  };
+
+  // --- LOGIC 4: Download ZIP ---
+  const downloadAllAsZip = async () => {
+    const ids = Object.keys(wavBlobs);
+    if (ids.length === 0) {
+      alert("Belum ada audio yang digenerate. Klik 'Generate Semua Audio' terlebih dahulu.");
+      return;
+    }
+
+    setIsZipping(true);
+
+    try {
+      // Pastikan JSZip ada
+      const JSZip = await loadJSZip();
+      if (!JSZip) throw new Error("JSZip library not loaded");
+
+      const zip = new JSZip();
+      const folder = zip.folder(`VoiceOver_${productName.replace(/\s+/g, '_')}`);
+
+      scriptResults.forEach(item => {
+        const blob = wavBlobs[item.id];
+        if (blob) {
+          // Bersihkan nama file
+          const cleanName = item.voiceName.split('-')[0].trim();
+          folder.file(`${cleanName}_VO_${item.id}.wav`, blob);
+          // Hanya audio saja (sesuai request)
+        }
+      });
+
+      const zipContent = await zip.generateAsync({ type: "blob" });
+      downloadBlob(zipContent, `VoicePack_${productName.replace(/\s+/g, '_')}.zip`);
+
+    } catch (e) {
+      console.error("Zip Error:", e);
+      alert("Gagal membuat file ZIP. Silakan coba download satu per satu.");
+    } finally {
+      setIsZipping(false);
+    }
+  };
+
+  // --- LOGIC 5: UI Interaction ---
+  const handleTextEdit = (id, newText) => {
+    setScriptResults(prev => prev.map(item => 
+      item.id === id ? { ...item, text: newText } : item
+    ));
+    if (audioCache[id]) {
+      setAudioCache(prev => { const n = { ...prev }; delete n[id]; return n; });
+      setWavBlobs(prev => { const n = { ...prev }; delete n[id]; return n; });
+    }
+  };
+
+  const handlePlay = async (item) => {
+    if (playingId === item.id) {
+      audioRef.current.pause();
+      setPlayingId(null);
+      return;
+    }
+    audioRef.current.pause();
+    let url = audioCache[item.id];
+    if (!url) {
+      url = await fetchAudio(item);
+    }
+    if (url) {
+      audioRef.current.src = url;
+      audioRef.current.onended = () => setPlayingId(null);
+      try {
+        await audioRef.current.play();
+        setPlayingId(item.id);
+      } catch (e) { console.error(e); }
+    }
+  };
+
+  const toggleVoice = (voiceId) => {
+    setSelectedVoices(prev => {
+      if (prev.includes(voiceId)) return prev.filter(v => v !== voiceId);
+      return [...prev, voiceId];
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans pb-20">
+      
+      {/* HEADER */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-4 md:px-6 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="bg-gradient-to-br from-indigo-600 to-purple-600 p-2.5 rounded-xl text-white shadow-lg shadow-indigo-200">
+              <Sparkles size={24} />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-slate-900 tracking-tight">AI Voice Studio Pro</h1>
+              <p className="text-xs text-slate-500 font-medium">Generate Massal Audio Iklan</p>
+            </div>
+          </div>
+          <div className="hidden md:block text-xs font-semibold bg-indigo-50 text-indigo-600 px-3 py-1 rounded-full border border-indigo-100">
+            Powered by kuybiz.com
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto p-4 md:p-6 grid grid-cols-1 lg:grid-cols-12 gap-8 mt-2">
+        
+        {/* === LEFT COLUMN: INPUTS === */}
+        <div className="lg:col-span-5 space-y-6">
+          
+          {/* STEP 1: PRODUCT DATA */}
+          <section className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 relative overflow-hidden">
+            <div className="absolute top-0 right-0 w-24 h-24 bg-indigo-50 rounded-bl-full -mr-10 -mt-10 opacity-50"></div>
+            
+            <div className="flex items-center gap-2 mb-4 relative z-10">
+               <span className="w-6 h-6 rounded-full bg-slate-800 text-white flex items-center justify-center text-xs font-bold">1</span>
+               <h2 className="text-sm font-bold text-slate-700 uppercase tracking-wide">Analisa Produk</h2>
+            </div>
+            <div className="space-y-4 relative z-10">
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Nama Produk</label>
+                <input 
+                  type="text" 
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none transition-all placeholder:text-slate-400 font-medium"
+                  placeholder="Contoh: Basreng Pedas Nampol"
+                  value={productName}
+                  onChange={(e) => setProductName(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Deskripsi & Keunggulan</label>
+                <textarea 
+                  rows="3"
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none transition-all placeholder:text-slate-400 text-sm"
+                  placeholder="Ceritakan tentang produkmu agar AI bisa membuat naskah yang menarik..."
+                  value={productDesc}
+                  onChange={(e) => setProductDesc(e.target.value)}
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* STEP 2: SETTINGS & CTA */}
+          <section className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+             <div className="flex items-center gap-2 mb-4">
+               <span className="w-6 h-6 rounded-full bg-slate-800 text-white flex items-center justify-center text-xs font-bold">2</span>
+               <h2 className="text-sm font-bold text-slate-700 uppercase tracking-wide">Target & CTA</h2>
+            </div>
+            
+            <div className="mb-4">
+               <label className="block text-xs font-semibold text-slate-500 mb-2 uppercase">Pilih Ajakan (CTA)</label>
+               <div className="grid grid-cols-3 gap-2">
+                <button 
+                  onClick={() => setCtaType('tiktok')}
+                  className={`p-3 rounded-xl border flex flex-col items-center justify-center gap-1 transition-all ${ctaType === 'tiktok' ? 'bg-black text-white border-black' : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}
+                >
+                  <ShoppingBag size={18} className={ctaType === 'tiktok' ? 'text-yellow-400' : 'text-slate-300'} />
+                  <span className="text-[10px] font-bold">TikTok</span>
+                </button>
+                <button 
+                  onClick={() => setCtaType('shopee')}
+                  className={`p-3 rounded-xl border flex flex-col items-center justify-center gap-1 transition-all ${ctaType === 'shopee' ? 'bg-orange-500 text-white border-orange-500' : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}
+                >
+                  <ShoppingCart size={18} />
+                  <span className="text-[10px] font-bold">Shopee</span>
+                </button>
+                <button 
+                  onClick={() => setCtaType('custom')}
+                  className={`p-3 rounded-xl border flex flex-col items-center justify-center gap-1 transition-all ${ctaType === 'custom' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}
+                >
+                  <Settings size={18} />
+                  <span className="text-[10px] font-bold">Custom</span>
+                </button>
+              </div>
+              {ctaType === 'custom' && (
+                <input 
+                  type="text" 
+                  className="mt-2 w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-indigo-500 focus:outline-none"
+                  placeholder="Ketik CTA sendiri..."
+                  value={customCtaText}
+                  onChange={(e) => setCustomCtaText(e.target.value)}
+                />
+              )}
+            </div>
+
+            <div className="flex gap-4">
+              <div className="flex-1">
+                <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Jumlah Voice Over</label>
+                <input 
+                  type="number" 
+                  min="1" 
+                  value={generateCount}
+                  onChange={(e) => setGenerateCount(Math.max(1, parseInt(e.target.value) || 1))}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-center font-bold text-slate-700"
+                  placeholder="Contoh: 20"
+                />
+              </div>
+              <div className="flex-1">
+                <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Target Karakter</label>
+                <input 
+                  type="number" 
+                  min="50" 
+                  max="1000"
+                  value={maxChars}
+                  onChange={(e) => setMaxChars(parseInt(e.target.value) || 200)}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-center font-bold text-slate-700"
+                  title="AI akan berusaha membuat naskah mendekati jumlah karakter ini"
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* STEP 3: SELECT NARRATOR */}
+          <section className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+             <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-full bg-slate-800 text-white flex items-center justify-center text-xs font-bold">3</span>
+                  <h2 className="text-sm font-bold text-slate-700 uppercase tracking-wide">Pilih Narator ({selectedVoices.length})</h2>
+                </div>
+            </div>
+            
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-64 overflow-y-auto pr-2 custom-scrollbar">
+              {AI_VOICES.map((voice) => (
+                <div 
+                  key={voice.id}
+                  onClick={() => toggleVoice(voice.id)}
+                  className={`
+                    relative p-3 rounded-xl border cursor-pointer transition-all flex items-center gap-3
+                    ${selectedVoices.includes(voice.id) 
+                      ? 'bg-indigo-50 border-indigo-500 ring-1 ring-indigo-500' 
+                      : 'bg-white border-slate-200 hover:border-indigo-300'}
+                  `}
+                >
+                  <div className={`w-10 h-10 rounded-full flex items-center justify-center text-lg shadow-sm flex-shrink-0
+                    ${voice.gender === 'female' ? 'bg-pink-100 text-pink-600' : 'bg-blue-100 text-blue-600'}
+                  `}>
+                    <Mic size={18} />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-bold text-slate-800 truncate">{voice.name}</div>
+                    <div className="text-[10px] text-slate-500">{voice.style}</div>
+                  </div>
+                  {selectedVoices.includes(voice.id) && (
+                    <div className="absolute top-2 right-2 text-indigo-600">
+                      <Check size={14} strokeWidth={3} />
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* MAIN BUTTON */}
+          <button 
+            onClick={generateSmartScripts}
+            disabled={isGeneratingScripts}
+            className={`
+              w-full py-4 rounded-xl font-bold text-lg shadow-lg shadow-indigo-200 transition-all flex items-center justify-center gap-2
+              ${isGeneratingScripts 
+                ? 'bg-slate-300 text-slate-500 cursor-not-allowed' 
+                : 'bg-gradient-to-r from-indigo-600 to-purple-700 hover:from-indigo-700 hover:to-purple-800 text-white hover:-translate-y-1 active:translate-y-0'}
+            `}
+          >
+            {isGeneratingScripts ? (
+              <><Loader2 size={24} className="animate-spin" /> Menganalisa Produk...</>
+            ) : (
+              <><Wand2 size={24} /> BUAT NASKAH & AUDIO</>
+            )}
+          </button>
+          
+          <p className="text-center text-xs text-slate-400">
+            AI akan menganalisa deskripsi produk untuk membuat naskah yang relevan.
+          </p>
+
+        </div>
+
+        {/* === RIGHT COLUMN: RESULTS === */}
+        <div className="lg:col-span-7">
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 min-h-[600px] flex flex-col overflow-hidden relative">
+            
+            {/* Toolbar Top */}
+            <div className="bg-white border-b border-slate-200 p-4 flex flex-col sm:flex-row justify-between items-center sticky top-0 z-20 gap-3">
+              <h3 className="font-bold text-slate-700 flex items-center gap-2">
+                <Layers size={20} className="text-indigo-600" />
+                Hasil ({scriptResults.length})
+              </h3>
+              
+              {/* Batch Actions */}
+              {scriptResults.length > 0 && (
+                <div className="flex gap-2 w-full sm:w-auto">
+                  <button 
+                    onClick={generateAllAudios}
+                    className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold rounded-lg border border-indigo-200 transition-colors"
+                  >
+                    <Volume2 size={16} /> GENERATE AUDIO
+                  </button>
+                  <button 
+                    onClick={downloadAllAsZip}
+                    disabled={isZipping}
+                    className={`flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow-sm transition-colors
+                      ${isZipping ? 'opacity-70 cursor-wait' : ''}
+                    `}
+                  >
+                    {isZipping ? <Loader2 size={16} className="animate-spin" /> : <Archive size={16} />}
+                    {isZipping ? 'ZIPPING...' : 'DOWNLOAD ZIP'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* List Area */}
+            <div className="flex-1 p-6 space-y-6 overflow-y-auto max-h-[calc(100vh-200px)] custom-scrollbar bg-slate-50/50">
+              
+              {scriptResults.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-slate-400 opacity-60 mt-10">
+                  <div className="w-24 h-24 bg-indigo-50 rounded-full flex items-center justify-center mb-6">
+                    <Sparkles size={48} className="text-indigo-200" />
+                  </div>
+                  <p className="font-bold text-lg text-slate-600">Belum ada naskah</p>
+                  <p className="text-sm max-w-xs text-center">Isi data produk di kiri, lalu klik "Buat Naskah & Audio" untuk memulai magic-nya.</p>
+                </div>
+              ) : (
+                scriptResults.map((item, index) => (
+                  <div key={item.id} className="bg-white rounded-xl border border-slate-200 shadow-sm hover:shadow-md transition-all group overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-500" style={{animationDelay: `${index * 100}ms`}}>
+                    
+                    {/* Item Header */}
+                    <div className="px-5 py-3 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
+                      <div className="flex items-center gap-3">
+                         <span className="bg-slate-800 text-white text-[10px] font-bold px-2 py-1 rounded">
+                            #{index + 1}
+                         </span>
+                         <span className="text-xs font-bold text-indigo-600 flex items-center gap-1 bg-indigo-50 px-2 py-1 rounded-full border border-indigo-100">
+                            <Mic size={12} /> {item.voiceName}
+                         </span>
+                      </div>
+                      
+                      {/* Status Audio */}
+                      {loadingAudio[item.id] ? (
+                        <div className="flex items-center gap-1 text-xs text-orange-500 font-medium bg-orange-50 px-2 py-1 rounded-full">
+                          <Loader2 size={12} className="animate-spin" /> Proses...
+                        </div>
+                      ) : audioCache[item.id] ? (
+                         <div className="flex items-center gap-1 text-xs text-emerald-600 font-bold bg-emerald-50 px-2 py-1 rounded-full border border-emerald-100">
+                          <Check size={12} /> Audio Ready
+                        </div>
+                      ) : (
+                        <div className="text-[10px] text-slate-400 font-medium">Menunggu generate...</div>
+                      )}
+                    </div>
+
+                    {/* Editable Text */}
+                    <div className="p-4 bg-white">
+                      <div className="relative">
+                        <textarea
+                          value={item.text}
+                          onChange={(e) => handleTextEdit(item.id, e.target.value)}
+                          rows={3}
+                          className="w-full text-sm text-slate-700 leading-relaxed border border-slate-200 rounded-lg p-3 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all resize-y"
+                          placeholder="Edit naskah di sini..."
+                        />
+                        <div className="flex justify-between items-center mt-2 px-1">
+                           <div className="flex items-center gap-1 text-[10px] text-slate-400">
+                              <Type size={12} /> Edit teks jika perlu
+                           </div>
+                           <div className={`text-xs font-bold ${item.text.length > maxChars ? 'text-red-500' : 'text-slate-400'}`}>
+                              {item.text.length} Karakter
+                           </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Action Footer */}
+                    <div className="px-5 py-3 bg-slate-50 border-t border-slate-100 flex gap-2">
+                      
+                      {/* Play Button */}
+                      <button 
+                        onClick={() => handlePlay(item)}
+                        className={`flex-1 flex items-center justify-center gap-2 py-2 rounded-lg text-sm font-bold transition-all
+                           ${playingId === item.id 
+                             ? 'bg-red-500 text-white hover:bg-red-600'
+                             : audioCache[item.id] ? 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100' : 'bg-indigo-600 text-white hover:bg-indigo-700'}
+                        `}
+                      >
+                         {playingId === item.id ? (
+                           <><Square size={16} fill="currentColor" /> Stop</>
+                         ) : loadingAudio[item.id] ? (
+                           <><Loader2 size={16} className="animate-spin" /> Wait</>
+                         ) : (
+                           <><Play size={16} fill="currentColor" /> {audioCache[item.id] ? 'Play Audio' : 'Generate Audio'}</>
+                         )}
+                      </button>
+
+                      {/* Download Single */}
+                      <button 
+                        onClick={() => {
+                          if (wavBlobs[item.id]) {
+                            downloadBlob(wavBlobs[item.id], `VO_${item.voiceName}_${item.id}.wav`);
+                          } else {
+                            alert("Generate audio dulu!");
+                          }
+                        }}
+                        disabled={!wavBlobs[item.id]}
+                        className={`px-4 rounded-lg border flex items-center justify-center transition-colors
+                          ${wavBlobs[item.id] 
+                            ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer shadow-sm' 
+                            : 'bg-slate-100 border-transparent text-slate-300 cursor-not-allowed'}
+                        `}
+                        title="Download Audio Ini"
+                      >
+                        <FileDown size={18} />
+                      </button>
+                    </div>
+
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+
+      </main>
+
+      <style>{`
+        .custom-scrollbar::-webkit-scrollbar {
+          width: 6px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+          background: transparent;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+          background-color: #cbd5e1;
+          border-radius: 20px;
+        }
+      `}</style>
+    </div>
+  );
+}
